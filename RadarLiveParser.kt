@@ -3,6 +3,7 @@ package dev.dataradar.radar
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.JsonPrimitive
 
 /**
  * 插件内自带的频道表解析器（分叉 1 甲：不引用运行环境 `parseM3u / parseTxt`）。
@@ -20,7 +21,7 @@ object RadarLiveParser {
     fun parse(text: String): List<RadarChannel> {
         val raw = text.replace("\r\n", "\n").replace("\r", "\n").trim()
         if (raw.isEmpty()) return emptyList()
-        tryJson(raw)?.let { return it }
+        runCatching { tryJson(raw) }.getOrNull()?.let { return it }
         return if (raw.contains("#EXTINF", true) || raw.contains("#EXTM3U", true)) {
             parseM3u(raw)
         } else {
@@ -106,26 +107,36 @@ object RadarLiveParser {
         if (!raw.startsWith("{") && !raw.startsWith("[")) return null
         val decoded = runCatching { JsonParser.parseString(raw) }.getOrNull() ?: return null
         val out = mutableListOf<RadarChannel>()
+        fun str(obj: JsonObject, key: String): String =
+            (obj.get(key) as? JsonPrimitive)?.asString.orEmpty()
+        fun arr(obj: JsonObject, key: String): JsonArray? =
+            obj.get(key)?.takeIf { it.isJsonArray }?.asJsonArray
+
         fun add(obj: JsonObject, group: String) {
-            val name = obj.get("name")?.asString
-                ?: obj.get("tvg-name")?.asString
-                ?: obj.get("title")?.asString.orEmpty()
+            val name = str(obj, "name")
+                .ifBlank { str(obj, "tvg-name") }
+                .ifBlank { str(obj, "title") }
             if (name.isBlank()) return
-            val urlText = obj.get("url")?.asString
-                ?: obj.get("urls")?.asString
-                ?: obj.get("api")?.asString
-                ?: obj.get("playUrl")?.asString.orEmpty()
+            val arrayUrls = arr(obj, "urls")
+                ?.mapNotNull { (it as? JsonPrimitive)?.asString }
+                ?.joinToString("#")
+                .orEmpty()
+            val urlText = str(obj, "url")
+                .ifBlank { str(obj, "urls") }
+                .ifBlank { arrayUrls }
+                .ifBlank { str(obj, "api") }
+                .ifBlank { str(obj, "playUrl") }
             if (urlText.isBlank()) return
             val urls = splitUrls(urlText, '#', '$', ',')
             if (urls.isEmpty()) return
             out.add(
                 RadarChannel(
-                    id = obj.get("tvg-id")?.asString ?: obj.get("tvgId")?.asString ?: name,
+                    id = str(obj, "tvg-id").ifBlank { str(obj, "tvgId") }.ifBlank { name },
                     name = name.trim(),
                     urls = urls,
                     group = group.ifEmpty { "未分组" },
-                    logo = obj.get("logo")?.asString ?: obj.get("tvg-logo")?.asString.orEmpty(),
-                    tvgId = obj.get("tvg-id")?.asString ?: obj.get("tvgId")?.asString.orEmpty(),
+                    logo = str(obj, "logo").ifBlank { str(obj, "tvg-logo") },
+                    tvgId = str(obj, "tvg-id").ifBlank { str(obj, "tvgId") },
                 ),
             )
         }
@@ -133,12 +144,12 @@ object RadarLiveParser {
         when {
             decoded.isJsonArray -> decoded.asJsonArray.forEach { (it as? JsonObject)?.let { o -> add(o, "") } }
             decoded.isJsonObject -> {
-                val groups = decoded.asJsonObject.getAsJsonArray("lives")
-                    ?: decoded.asJsonObject.getAsJsonArray("channels")
+                val root = decoded.asJsonObject
+                val groups = arr(root, "lives") ?: arr(root, "channels")
                 groups?.forEach { g ->
                     val obj = g as? JsonObject ?: return@forEach
-                    val gName = obj.get("group")?.asString ?: obj.get("name")?.asString.orEmpty()
-                    val chs = obj.getAsJsonArray("channels") ?: obj.getAsJsonArray("list")
+                    val gName = str(obj, "group").ifBlank { str(obj, "name") }
+                    val chs = arr(obj, "channels") ?: arr(obj, "list")
                     chs?.forEach { c -> (c as? JsonObject)?.let { o -> add(o, gName) } }
                 }
             }

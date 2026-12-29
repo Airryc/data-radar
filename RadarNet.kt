@@ -140,6 +140,33 @@ object RadarNet {
         return text
     }
 
+    /** 带状态的文本拉取结果：供探活区分「明确失败」与「临时异常 / 超时」。 */
+    data class TextFetch(val body: String?, val status: Int, val transient: Boolean)
+
+    /**
+     * 探活用文本拉取：返回 HTTP 状态，并把超时 / 连接异常 / 限流 / 5xx 归为临时异常；
+     * 404 / 410 等明确 4xx 返回非临时失败，正文解析交给调用方判断。
+     */
+    fun getTextDetailed(url: String, timeoutMs: Long): TextFetch {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = open(url, timeoutMs, null)
+            val code = conn.responseCode
+            if (code < 200 || code >= 300) {
+                val transient = code == 403 || code == 408 || code == 425 || code == 429 || code >= 500
+                return TextFetch(null, code, transient)
+            }
+            val raw = readLimited(conn.inputStream, timeoutMs, MAX_BODY_BYTES)
+            val gz = conn.contentEncoding?.equals("gzip", true) == true
+            val bytes = if (gz) decodeGzipLimited(raw) ?: return TextFetch(null, code, true) else raw
+            TextFetch(String(bytes, StandardCharsets.UTF_8), code, false)
+        } catch (_: Exception) {
+            TextFetch(null, 0, true)
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
     /** 拉原始字节；EPG 多为 gzip，调用方按需解压。非 2xx / 异常返回 null。 */
     fun getBytes(url: String, timeoutMs: Long, accept: String? = null, maxBytes: Int = MAX_BODY_BYTES): ByteArray? {
         var conn: HttpURLConnection? = null

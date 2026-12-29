@@ -40,6 +40,8 @@ class RadarExtension @JvmOverloads constructor(
         ExtSettingSchema("film", "点播", ExtSettingSchema.Kind.TOGGLE, "true"),
         ExtSettingSchema("live", "直播", ExtSettingSchema.Kind.TOGGLE, "true"),
         ExtSettingSchema("epg", "节目单", ExtSettingSchema.Kind.TOGGLE, "true"),
+        ExtSettingSchema("repo", "仓库", ExtSettingSchema.Kind.TOGGLE, "false"),
+        ExtSettingSchema("single", "单源", ExtSettingSchema.Kind.TOGGLE, "true"),
     )
 
     /** 观察名单持久化：最近一次达标失败（弱候选）的表，下轮优先再试；经运行环境 persist 跨轮保留。 */
@@ -75,7 +77,12 @@ class RadarExtension @JvmOverloads constructor(
     private fun cleanNotes(raw: List<String>): List<String> =
         raw.filter { !it.contains("http://") && !it.contains("https://") }.distinct()
 
-    private fun runInput(ctx: ExtRunContext, cap: ExtCapability): RadarRunInput {
+    private fun runInput(
+        ctx: ExtRunContext,
+        cap: ExtCapability,
+        findRepos: Boolean = true,
+        findSingles: Boolean = true,
+    ): RadarRunInput {
         RadarNet.diagnostic = { msg -> ctx.log?.invoke("[扩展网络] $msg") }
         return RadarRunInput(
             urls = ctx.urls,
@@ -86,6 +93,10 @@ class RadarExtension @JvmOverloads constructor(
             timeoutMs = ctx.timeoutMs,
             onProgress = { _, msg -> ctx.onProgress?.invoke(cap, msg) },
             log = ctx.log,
+            // 旧运行环境没有该字段时降级为空表（只是不跳过已知仓库）。
+            knownRepoUrls = runCatching { ctx.knownRepoUrls }.getOrElse { emptyList() },
+            findRepos = findRepos,
+            findSingles = findSingles,
         )
     }
 
@@ -98,6 +109,8 @@ class RadarExtension @JvmOverloads constructor(
         val filmOn = ctx.settings.bool("film", true)
         val liveOn = ctx.settings.bool("live", true)
         val epgOn = ctx.settings.bool("epg", true) && liveOn
+        val repoOn = ctx.settings.bool("repo", false)
+        val singleOn = ctx.settings.bool("single", true)
         val enabled = ctx.caps.filter { cap ->
             when (cap.key) {
                 FILM.key -> filmOn
@@ -117,12 +130,43 @@ class RadarExtension @JvmOverloads constructor(
         RadarNet.beginRun()
         try {
             if (FILM in enabled) {
-                try {
-                    ctx.onProgress?.invoke(FILM, "正在找点播…")
-                    val r = engine.discoverFilm(runInput(ctx, FILM), ctx.knownSourceApis.toSet(), cursor)
-                    val n = ctx.sink.addSources(r.usable.map { it.toEntry() })
+                if (!repoOn && !singleOn) {
+                    notes += "点播：仓库与单源均关闭，已跳过"
+                } else {
+                    try {
+                        ctx.onProgress?.invoke(FILM, if (repoOn && singleOn) "正在找点播…" else if (repoOn) "正在找仓库…" else "正在找单源…")
+                    val r = engine.discoverFilm(runInput(ctx, FILM, repoOn, singleOn), ctx.knownSourceApis.toSet(), cursor)
+                    // 引擎按「仓库」「单源」两个开关分派：仓库关时只交拆出来并判活通过的单源配置。
+                    val configs = r.configs
+                    var n = 0
+                    if (configs.isNotEmpty()) {
+                        n = try {
+                            ctx.sink.addConfigSnapshots(configs.map { it.toConfigEntry() })
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: LinkageError) {
+                            // 旧宿主没有配置快照口：退回只交带地址的仓库；单源配置无法在旧多仓模型落地，跳过。
+                            val legacy = configs.filter { it.url.startsWith("http") }
+                            if (legacy.isEmpty()) {
+                                ctx.log?.invoke("仓库：运行环境不支持配置快照，跳过 ${configs.size} 个")
+                                0
+                            } else {
+                                try {
+                                    val ln = ctx.sink.addRepos(legacy.map { it.toEntry() })
+                                    notes += "运行环境较旧，仅上交 $ln 个仓库地址"
+                                    ln
+                                } catch (e2: CancellationException) {
+                                    throw e2
+                                } catch (e2: Throwable) {
+                                    ctx.log?.invoke("仓库：${e2.javaClass.simpleName}: ${e2.message.orEmpty()}")
+                                    notes += if (e2 is LinkageError) "仓库：运行环境暂不支持" else "仓库：失败（详见日志）"
+                                    0
+                                }
+                            }
+                        }
+                    }
                     added += n
-                    notes += "点播：$n 条入库"
+                    notes += "点播：$n 个配置入库"
                     notes.addAll(cleanNotes(r.notes))
                 } catch (e: CancellationException) {
                     throw e
@@ -131,6 +175,7 @@ class RadarExtension @JvmOverloads constructor(
                     ctx.log?.invoke("点播：${e.javaClass.simpleName}: ${e.message.orEmpty()} | " +
                         e.stackTrace.take(3).joinToString("; ") { it.toString() })
                     notes += "点播：失败（详见日志）"
+                }
                 }
             }
 

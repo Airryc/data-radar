@@ -165,7 +165,9 @@ val writeExtManifest by tasks.registering {
                 {"key": "auto", "label": "自动跑", "kind": "TOGGLE", "defaultValue": "true"},
                 {"key": "film", "label": "点播", "kind": "TOGGLE", "defaultValue": "true"},
                 {"key": "live", "label": "直播", "kind": "TOGGLE", "defaultValue": "true"},
-                {"key": "epg", "label": "节目单", "kind": "TOGGLE", "defaultValue": "true"}
+                {"key": "epg", "label": "节目单", "kind": "TOGGLE", "defaultValue": "true"},
+                {"key": "repo", "label": "仓库", "kind": "TOGGLE", "defaultValue": "false"},
+                {"key": "single", "label": "单源", "kind": "TOGGLE", "defaultValue": "true"}
               ],
               "action": {
                 "startLabel": "开始",
